@@ -1,7 +1,7 @@
 """Metrics of one event's automatic CMT inversion, from SeismicNow's ``scope=all`` download.
 
 Inputs, under the unpacked download (``<cache_dir>/cmt/<event_id>/``): ``event.csv``
-(the GeoNet origin inverted), ``cmt_selection.csv`` (one row a run: status, VR, Mw,
+(the GeoNet origin inverted: ``datetime``, ``lat``, ``lon``, ``depth``, magnitudes), ``cmt_selection.csv`` (one row a run: status, VR, Mw,
 whether selected), ``cmt_solution.csv`` (the main solution, GeoNet catalogue format,
 Mo in dyne.cm), ``station_vr.csv`` (station VR, robust z and outlier flags),
 ``timings.csv`` (stage timings of the pipeline and of each run) and, per run,
@@ -59,7 +59,8 @@ Event metrics (resolution ``''``)
 cmt.n_runs / cmt.n_runs_ok         count   runs in cmt_selection.csv, and those ``ok``
 cmt.mw                             -       the main solution's Mw; detail: the selected run
 cmt.geonet_magnitude               -       event.csv's ``mag_orig`` (GeoNet's magnitude; ``mag``, NZGMDB's ML,
-                                           when absent); detail: both and their types
+                                           when absent); detail: both and their types, and the origin the
+                                           CMT was run on (origin_time, latitude, longitude, depth_km)
 cmt.mw_minus_geonet                -       cmt.mw - cmt.geonet_magnitude
 cmt.solution_mo_ratio              ratio   cmt_solution.csv Mo (dyne.cm) / (selected M0_Nm x 1e7)
 cmt.solution_mw_diff               -       abs(cmt_solution.csv Mw - selected run's Mw)
@@ -545,6 +546,11 @@ def extract_cmt(db: sqlite3.Connection, event_id: str, event_dir: Path) -> None:
                 "mag_type": origin.get("mag_type"),
                 "mag_orig": number(origin.get("mag_orig")),
                 "mag_orig_type": origin.get("mag_orig_type"),
+                # The origin the CMT was run on, for comparing with GeoNet's current one.
+                "origin_time": origin.get("datetime"),
+                "latitude": number(origin.get("lat")),
+                "longitude": number(origin.get("lon")),
+                "depth_km": number(origin.get("depth")),
             },
         )
         if mw is not None and geonet is not None:

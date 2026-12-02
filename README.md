@@ -32,6 +32,14 @@ Each repository's `ai-issue-solver` from
 Claude dismisses a finding that is not a problem, and files one whose cause it could
 not establish in realtime_simulation_workflow without `ai-ok`, for a person.
 
+When a finding says the recordings are far off both the simulation and the NSHM 2022
+GMMs the same way (`science.event_term`), the source is the suspect: the simulation is
+built from SeismicNow's automatic CMT, and the GMMs are computed for the same source.
+Claude then fetches that event's CMT (`auto-scan --review cmt fetch`) and reads it with
+no checklist. If the posted CMT is massively wrong and explains the misfit, it links the
+finding to an open issue in `ucgmsim/cmt_solutions` or files one there, under the CMT
+review's rules (below). If the CMT looks sound, it triages the finding as usual.
+
 ## Running it locally
 
 ```sh
@@ -85,7 +93,7 @@ paths in `<NAME>_FILE`).
 Use a fine-grained personal access token with resource owner `ucgmsim`, limited to
 this repository and every repository a run's manifest names in `sources` (the
 workflow itself, `sw4`, `workflow`, `source_modelling`, `IM_calculation`, `qcore`, and
-so on). Give it these repository permissions:
+so on), and `cmt_solutions`, where both triages file CMT issues. Give it these repository permissions:
 
 - **Issues: read and write.** It views, files, comments on, reopens and labels issues,
   and creates the `scan`, `ai-suggested`, `ai-ok`, `ai-serious` and
@@ -134,13 +142,33 @@ Run it by hand from the Actions tab. The inputs are `event` (rescan one event wi
 
 ## The CMT review
 
-`.github/workflows/cmt.yml` reviews the automatic centroid moment tensors SeismicNow
-posts in the same way: `cmt_solutions`' `auto_cmt` runs BayesISOLA three times an event
-(`all_stations`, `azimuth`, `drop_outliers_dev`), and each posting is checked for
-scientific problems (the solution's internal consistency, the runs' agreement, the fit,
-the grid, the posterior, the magnitude against GeoNet's) and performance problems
-(`timings.csv`'s stage timings against their history). The checks are listed in
-`src/auto_scan/cmt/checks.py`'s docstring.
+`.github/workflows/cmt.yml` watches the automatic centroid moment tensors SeismicNow
+posts: `cmt_solutions`' `auto_cmt` runs BayesISOLA three times an event
+(`all_stations`, `azimuth`, `drop_outliers_dev`), the run with the highest VR is
+posted, and SeismicNow shows its Mw and centroid in place of GeoNet's. The review flags
+a posted CMT only when its magnitude or centroid looks massively wrong. There are two
+checks (`src/auto_scan/cmt/checks.py`), each one finding across all events:
+
+- `cmt.magnitude_wild`: the posted Mw differs from GeoNet's current magnitude by more
+  than 1.0.
+- `cmt.centroid_wild`: the posted centroid is more than 50 km from GeoNet's current
+  epicentre, or more than 100 km from its depth.
+
+GeoNet's current origin comes from `https://api.geonet.org.nz/quake/<id>`, fetched at
+ingest and refreshed for events under 3 days old until its quality is `best`. An event
+is evaluated once the quality is `best` or the origin is over 24 h old. GeoNet is not a
+reference: its automatic origins, ML magnitudes and default depths can be the wrong
+side. A wild disagreement only triggers a review of that solution. Low variance
+reduction, few stations, an isotropic part, a grid edge, runs that disagree, the
+jackknife, the posterior and timings are not checked: none of them alone makes a posted
+solution wrong.
+
+The open-ended review of a CMT's download, with no checklist, used to run here on every
+posted solution and filed too many issues. It now lives in the simulation triage
+(`prompts/triage.md`): it runs when the recordings are far off both the simulation and
+the NSHM GMMs the same way (`science.event_term`). That agreement is independent
+evidence that the source, and so the CMT, is wrong; a disagreement with GeoNet or a low
+VR is not.
 
 - It keeps its own database, `cmt.db` (`AUTO_SCAN_CMT_DB`), in the same state store
   as `scan.db`, with the same schema and findings lifecycle (`--review cmt` on any
@@ -156,42 +184,29 @@ the grid, the posterior, the magnitude against GeoNet's) and performance problem
   `cmt-posted` with `client_payload.events`, or locally
   `uv run auto-scan --review cmt collect <id> ... && uv run auto-scan --review cmt check`.
   An event whose download has no `cmt_selection.csv` is skipped with a message.
-- The triage (`prompts/cmt_triage.md`) files every issue in `ucgmsim/cmt_solutions`,
-  assigned to Joel Ridden (`joelridden`) and mentioning him. A cause in BayesISOLA's
-  code is labelled `BayesISOLA`, since we can't file in AaronJR474/BayesISOLA.
-  `SCAN_GH_TOKEN` must therefore cover `ucgmsim/cmt_solutions` (Issues: read and write;
-  Contents: read).
 - SeismicNow's results record no code versions, so a CMT finding has no commit range:
   the triage reads the default branches.
+- Findings of checks that no longer exist are dismissed when the checks run.
 
-It looks at each posting in three ways, because a check only finds what someone thought
-to test:
+The triage (`prompts/cmt_triage.md`) runs only when a finding is open. For each event
+the finding lists it fetches the download, looks at the waveform fits and tables, and
+decides which side is wrong. Each finding gets one outcome:
 
-- **Checks** (`src/auto_scan/cmt/checks.py`): one finding per problem, across events.
-  Pipeline checks aim at a kind of bug or cost. Product criteria ask whether the main
-  solution can be trusted: stations, fit, signal, magnitude, grid edge, jackknife,
-  station misfit, agreement between runs, isotropic share. They compare with fixed
-  references, not with the history, so a run of poor solutions can't become the norm.
-- **Verdicts** (`src/auto_scan/cmt/verdict.py`): each posted solution is graded
-  `good`, `doubtful` or `reject` from the product criteria. A rejected one is a finding
-  of its own, `cmt.verdict` with the event as its subject, so one event's dismissal
-  never speaks for another. Three `cmt.population.*` checks then look at the last 20
-  verdicts together: the share rejected, the share of largely isotropic full tensors,
-  and whether Mw is inflated where the fit is poor.
-- **The open-ended review** (`src/auto_scan/cmt/observe.py`, the workflow's `explore`
-  job): one Claude per event not yet read, with the whole download (figures included)
-  and a sheet of numbers (`auto-scan --review cmt sheet <event>`), and with no word of
-  what the checks test (`prompts/cmt_explore.md`). What it sees goes in the
-  `observations` table, each under a key naming the phenomenon. An event is read once,
-  and again if its CMT is re-run.
+- an open issue already covers the cause: `link` the finding to it, with no comment
+  unless the new events show a cause the issue lacks (at most one comment per issue a
+  run);
+- the posted solution is massively wrong and nothing covers it: one issue for the cause,
+  covering all the events, then `link`;
+- the posted solution is defensible (GeoNet is off, or the difference is explained):
+  `dismiss` with the numbers.
 
-The triage then takes **every** open finding and observation in one run (`max-findings`
-is 0, all, by default). It has a fourth outcome besides a code cause, an unexplained
-problem and a dismissal: the published result is wrong though no code is broken, which
-it files once per policy gap with the label `cmt-quality` and links every event's
-verdict to. For each observation it decides: already covered (`resolve <key> known`),
-new (an issue for the problem, and one in this repository proposing the check that would
-catch it from now on; `resolve <key> filed`), or not a problem (`resolve <key> dismissed`).
+Issues go in `ucgmsim/cmt_solutions`, assigned to Joel Ridden (`joelridden`) and
+mentioning him, labelled `scan`, `cmt`, `ai-suggested` and `ai-serious` (and
+`BayesISOLA` when the cause is in BayesISOLA's code, since we can't file in
+AaronJR474/BayesISOLA). `SCAN_GH_TOKEN` must therefore cover `ucgmsim/cmt_solutions`
+(Issues: read and write; Contents: read), for this triage and for the simulation
+triage's CMT reviews alike. The triage files nothing in this repository and nothing
+about fit quality or performance on its own.
 
 `ci.yml` and `claude-review.yml` call meta-ci-action's shared workflows (`@v2`), as
 every ucgmsim repository does. `lefthook.yml` runs the same checks as git hooks

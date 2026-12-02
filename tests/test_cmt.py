@@ -1,5 +1,7 @@
-"""Tests of the CMT review: extraction from a synthetic SeismicNow download, the checks
-on planted bugs and on clean runs, and which events the collector takes.
+"""Tests of the CMT review: extraction from a synthetic SeismicNow download, GeoNet's
+current origin, the two checks (magnitude and centroid wildly unlike GeoNet's), retiring
+the old checks' findings, and which events the collector takes. No network: GeoNet and
+SeismicNow are stubbed.
 
 The fixture mirrors the layout of SeismicNow's ``cmt_results?scope=all`` zip for
 2026p866048, cut down to the columns the extractor reads.
@@ -15,8 +17,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from auto_scan import engine, issues, publish, registry
-from auto_scan.cmt import checks, collect, extract, observe, source, verdict
+from auto_scan import cli, engine, issues, publish, registry
+from auto_scan.cmt import checks, collect, extract, geonet, source
 from auto_scan.config import Config
 from auto_scan.db import connect, set_metric
 
@@ -189,6 +191,9 @@ def write_download(root: Path, *, dev_tensor: dict[str, float] | None = None, **
                 "mag_type": "ML",
                 "mag_orig": 5.33,
                 "mag_orig_type": "M",
+                "lat": -43.0,
+                "lon": 171.7,
+                "depth": 8.0,
             }
         ],
     )
@@ -295,6 +300,10 @@ def test_extract_clean_download(tmp_path: Path) -> None:
     assert value("", "cmt.solution_mo_ratio") == pytest.approx(1.0)
     assert value("", "cmt.outlier.drop_mismatches") == 0
     assert value("", "cmt.time_to_solution_s") == pytest.approx(27 * 60 + 32)
+    origin = json.loads(
+        db.execute("SELECT detail FROM metrics WHERE metric = 'cmt.geonet_magnitude'").fetchone()["detail"]
+    )
+    assert (origin["latitude"], origin["longitude"], origin["depth_km"]) == (-43.0, 171.7, 8.0)
     # Re-extracting replaces rather than duplicates.
     extract.extract_cmt(db, EVENT, tmp_path / EVENT)
     assert db.execute("SELECT count(*) FROM metrics WHERE metric = 'cmt.vr'").fetchone()[0] == 3
@@ -307,253 +316,6 @@ def test_extract_without_selection_writes_nothing(tmp_path: Path) -> None:
     db = connect(":memory:")
     extract.extract_cmt(db, EVENT, root)
     assert db.execute("SELECT count(*) FROM metrics").fetchone()[0] == 0
-
-
-def test_every_check_passes_a_clean_event(tmp_path: Path) -> None:
-    db = ingested(tmp_path)
-    registry.load_cmt_plugins()
-    evaluations = [e for check in registry.CMT_CHECKS for e in check(db, EVENT)]
-    assert {e.check_id for e in evaluations} >= {
-        "cmt.run_failed",
-        "cmt.deviatoric_not_enforced",
-        "cmt.moment_inconsistent",
-        "cmt.selected_on_grid_edge",
-        "cmt.selected_few_stations",
-        "cmt.posterior_overconfident",
-        "cmt.runs_disagree",
-        "cmt.magnitude_offset",
-        "cmt.outlier_drop_mismatch",
-        "cmt.jackknife_unstable",
-        "cmt.negative_vr_stations",
-        "cmt.low_variance_reduction",
-        "cmt.perf.slow_pipeline",
-        "cmt.perf.unattributed_time",
-        "cmt.perf.time_to_solution",
-    }
-    assert [e for e in evaluations if e.failing and e.check_id != "cmt.perf.repeated_preprocessing"] == []
-    assert all(e.check_id.startswith("cmt.") for e in evaluations)
-
-
-def test_repeated_preprocessing_fires_on_the_real_pattern(tmp_path: Path) -> None:
-    # Every run of the fixture spends 160 s preprocessing, as 2026p866048's did.
-    db = ingested(tmp_path)
-    [evaluation] = list(checks.repeated_preprocessing(db, EVENT))
-    assert evaluation.failing and evaluation.value == pytest.approx(3.0)
-
-
-def test_m0_bug_is_caught(tmp_path: Path) -> None:
-    db = ingested(tmp_path, m0_scale=10.0)
-    assert failing(db, checks.moment_inconsistent) == {"m0_tensor": ["all_stations"]}
-
-
-def test_mw_convention_change_passes_but_a_wrong_constant_fails(tmp_path: Path) -> None:
-    assert failing(ingested(tmp_path / "a", mw_constant=9.1), checks.moment_inconsistent) == {}
-    assert "mw_m0" in failing(ingested(tmp_path / "b", mw_constant=9.3), checks.moment_inconsistent)
-
-
-def test_iso_bug_is_caught(tmp_path: Path) -> None:
-    assert failing(ingested(tmp_path, iso_offset=5.0), checks.moment_inconsistent) == {"iso_percent": ["all_stations"]}
-
-
-def test_deviatoric_constraint_not_applied(tmp_path: Path) -> None:
-    db = ingested(tmp_path, dev_tensor=TENSOR)
-    assert failing(db, checks.deviatoric_not_enforced) == {"drop_outliers_dev": ["drop_outliers_dev"]}
-
-
-def test_runs_disagree(tmp_path: Path) -> None:
-    flipped = {**TENSOR, "Mrp": -TENSOR["Mrp"], "Mtp": -TENSOR["Mtp"] * 3}
-    db = ingested(tmp_path, dev_tensor=deviatoric(flipped))
-    [evaluation] = list(checks.runs_disagree(db, EVENT))
-    assert evaluation.failing
-    assert evaluation.evidence["kagan_all_stations_to_drop_outliers_dev_deg"] > checks.KAGAN_MAX_DEG
-
-
-def test_runs_disagree_sees_the_azimuth_run(tmp_path: Path) -> None:
-    # all_stations and drop_outliers_dev agree; only the azimuth run is another mechanism.
-    db = ingested(tmp_path)
-    assert not next(iter(checks.runs_disagree(db, EVENT))).failing
-    set_metric(db, EVENT, "azimuth", "cmt.kagan_to_selected_deg", 86.8)
-    [evaluation] = list(checks.runs_disagree(db, EVENT))
-    assert evaluation.failing and evaluation.evidence["kagan_to_selected_deg"]["azimuth"] == 86.8
-    # A 33-degree azimuth run, as on the well-fitted 2026p866048, is not a disagreement.
-    set_metric(db, EVENT, "azimuth", "cmt.kagan_to_selected_deg", 32.7)
-    assert not next(iter(checks.runs_disagree(db, EVENT))).failing
-
-
-def test_selected_on_grid_edge_from_posterior(tmp_path: Path) -> None:
-    db = ingested(tmp_path)
-    set_metric(db, EVENT, "all_stations", "cmt.posterior.boundary_probability", 0.9999)
-    [evaluation] = list(checks.selected_on_grid_edge(db, EVENT))
-    assert evaluation.failing
-
-
-def test_two_station_solution_and_failed_run(tmp_path: Path) -> None:
-    db = ingested(tmp_path)
-    set_metric(db, EVENT, "all_stations", "cmt.n_stations", 2.0)
-    set_metric(
-        db, EVENT, "azimuth", "cmt.run_ok", 0.0, "bool", {"status": "failed", "message": "ValueError: 2 sectors"}
-    )
-    assert failing(db, checks.selected_few_stations) == {"": ["all_stations"]}
-    assert failing(db, checks.run_failed) == {"azimuth": ["azimuth"]}
-    # A failed run's timings stop where it failed: no perf verdict on them.
-    set_metric(db, EVENT, "azimuth", "cmt.timing.other_s", 390.0)
-    assert failing(db, checks.unattributed_time) == {}
-
-
-def test_posterior_not_rescaled(tmp_path: Path) -> None:
-    db = ingested(tmp_path)
-    set_metric(db, EVENT, "all_stations", "cmt.reduced_chi_square", 36.9)
-    set_metric(db, EVENT, "all_stations", "cmt.posterior.variance_scale", 1.0)
-    assert failing(db, checks.posterior_overconfident) == {"": ["all_stations"]}
-
-
-def test_magnitude_offset_is_fixed_whatever_the_history(tmp_path: Path) -> None:
-    db = ingested(tmp_path)
-    # A history of poor solutions (as the first eight events were) must not excuse +1.42.
-    for day, value in enumerate([-0.39, 0.35, -0.4, -0.13, 0.73, 0.08], start=1):
-        past = f"2026p00000{day}"
-        db.execute(
-            "INSERT INTO events (event_id, event_dir, origin_time) VALUES (?, ?, ?)",
-            (past, past, f"2026-11-0{day}T00:00:00+00:00"),
-        )
-        db.execute(
-            "INSERT INTO runs (event_id, resolution, written) VALUES (?, 'all_stations', ?)",
-            (past, f"2026-11-0{day}T01:00:00+00:00"),
-        )
-        set_metric(db, past, "", "cmt.mw_minus_geonet", value)
-    for offset, fails in [(1.42, True), (0.73, True), (0.35, False), (-0.55, False), (-1.2, True)]:
-        set_metric(db, EVENT, "", "cmt.mw_minus_geonet", offset)
-        assert next(iter(checks.magnitude_offset(db, EVENT))).failing is fails, offset
-
-
-def test_isotropic_and_no_signal(tmp_path: Path) -> None:
-    db = ingested(tmp_path)
-    assert failing(db, checks.selected_isotropic) == {} and failing(db, checks.no_signal) == {}
-    set_metric(db, EVENT, "all_stations", "cmt.iso_percent", 65.8)
-    assert failing(db, checks.selected_isotropic) == {"": ["all_stations"]}
-    set_metric(db, EVENT, "all_stations", "cmt.vr", 0.011)
-    set_metric(db, EVENT, "all_stations", "cmt.reduced_chi_square", 0.53)
-    assert failing(db, checks.no_signal) == {"": ["all_stations"]}
-    # A poor fit to real signal (the misfit far above the noise) is low VR, not no signal.
-    set_metric(db, EVENT, "all_stations", "cmt.reduced_chi_square", 6.8)
-    assert failing(db, checks.no_signal) == {}
-
-
-def graded(db: sqlite3.Connection) -> str:
-    result = verdict.grade(db, EVENT)
-    assert result is not None
-    return result.grade
-
-
-def test_verdict_grades(tmp_path: Path) -> None:
-    db = ingested(tmp_path)
-    assert graded(db) == "good"
-    [evaluation] = list(verdict.verdict(db, EVENT))
-    assert (evaluation.subject, evaluation.failing, evaluation.summary) == (EVENT, False, "good")
-    # One doubt: doubtful, and not a finding.
-    set_metric(db, EVENT, "all_stations", "cmt.iso_percent", 45.0)
-    assert graded(db) == "doubtful"
-    assert not next(iter(verdict.verdict(db, EVENT))).failing
-    # Three doubts reject it.
-    set_metric(db, EVENT, "all_stations", "cmt.jackknife.max_kagan_deg", 84.0)
-    set_metric(db, EVENT, "all_stations", "cmt.posterior.boundary_probability", 1.0)
-    [evaluation] = list(verdict.verdict(db, EVENT))
-    assert evaluation.failing and evaluation.evidence["grade"] == "reject"
-    assert {c["check_id"] for c in evaluation.evidence["failed_criteria"]} == {
-        "cmt.selected_isotropic",
-        "cmt.jackknife_unstable",
-        "cmt.selected_on_grid_edge",
-    }
-
-
-def test_one_reject_criterion_rejects_and_each_event_is_its_own_finding(tmp_path: Path) -> None:
-    db = ingested(tmp_path)
-    set_metric(db, EVENT, "all_stations", "cmt.n_stations", 2.0)
-    registry.load_cmt_plugins()
-    engine.run_checks(db, checks=registry.CMT_CHECKS)
-    finding = db.execute("SELECT * FROM findings WHERE check_id = 'cmt.verdict'").fetchone()
-    assert finding["subject"] == EVENT and finding["status"] == "open" and finding["severity"] == "high"
-    # Dismissing the shared criterion finding does not close the event's own verdict.
-    shared = db.execute("SELECT id FROM findings WHERE check_id = 'cmt.selected_few_stations'").fetchone()
-    issues.dismiss(db, shared["id"], "by design")
-    assert db.execute("SELECT status FROM findings WHERE check_id = 'cmt.verdict'").fetchone()[0] == "open"
-
-
-def population_db(tmp_path: Path, vrs: list[float], offsets: list[float], isos: list[float]) -> sqlite3.Connection:
-    """Events a day apart, each a clean download with its posted VR, Mw offset and ISO overridden."""
-    db = connect(":memory:")
-    for day, (vr, offset, iso) in enumerate(zip(vrs, offsets, isos, strict=True), start=1):
-        event = f"2026p00000{day}"
-        root = write_download(tmp_path / event)
-        db.execute(
-            "INSERT INTO events (event_id, event_dir, origin_time) VALUES (?, ?, ?)",
-            (event, event, f"2026-11-0{day}T00:00:00+00:00"),
-        )
-        for run in ("all_stations", "azimuth", "drop_outliers_dev"):
-            db.execute(
-                "INSERT INTO runs (event_id, resolution, status, written) VALUES (?, ?, 'ok', ?)",
-                (event, run, f"2026-11-0{day}T01:00:00+00:00"),
-            )
-        extract.extract_cmt(db, event, root)
-        set_metric(db, event, "all_stations", "cmt.vr", vr)
-        set_metric(db, event, "drop_outliers_dev", "cmt.vr", vr * 0.98)  # one parameter fewer: never higher
-        set_metric(db, event, "drop_outliers_dev", "cmt.vr", vr - 0.004)
-        set_metric(db, event, "", "cmt.mw_minus_geonet", offset)
-        set_metric(db, event, "all_stations", "cmt.iso_percent", iso)
-    return db
-
-
-def test_population_checks(tmp_path: Path) -> None:
-    # The pattern of the first eight events: two well fitted, the rest poor and inflated.
-    db = population_db(
-        tmp_path,
-        vrs=[0.64, 0.014, 0.19, 0.011, 0.03, 0.55],
-        offsets=[-0.39, 0.35, 0.73, 0.08, 1.42, -0.55],
-        isos=[-9, 8, -51, -54, -38, -10],
-    )
-    last = "2026p000006"
-    by_id = {e.check_id: e for e in verdict.population(db, last)}
-    share = by_id["cmt.population.rejected_share"]
-    assert share.failing and share.value == pytest.approx(4 / 6)
-    assert set(share.evidence["rejected"]) == {"2026p000002", "2026p000003", "2026p000004", "2026p000005"}
-    iso = by_id["cmt.population.isotropic_selected"]
-    assert iso.failing and iso.value == pytest.approx(3 / 6)
-    assert iso.evidence["vr_all_stations_vs_deviatoric"]["deviatoric_higher"] == 0
-    inflation = by_id["cmt.population.moment_inflation"]
-    assert inflation.failing and inflation.value == pytest.approx(0.54 - (-0.47))
-    # Too few events: no verdict on the population yet.
-    assert list(verdict.population(db, "2026p000004")) == []
-
-
-def test_population_passes_when_solutions_are_good(tmp_path: Path) -> None:
-    db = population_db(tmp_path, vrs=[0.6] * 5, offsets=[-0.4] * 5, isos=[-9] * 5)
-    evaluations = list(verdict.population(db, "2026p000005"))
-    assert {e.check_id for e in evaluations} == {"cmt.population.rejected_share", "cmt.population.isotropic_selected"}
-    assert not any(e.failing for e in evaluations)
-
-
-def test_outlier_drop_mismatch(tmp_path: Path) -> None:
-    root = write_download(tmp_path / EVENT)
-    rows = extract.read_rows(root / "station_vr.csv")
-    rows[0].update(outlier_all_stations="True", outlier_azimuth="True", dropped="False")
-    write_csv(root / "station_vr.csv", rows)
-    db = connect(":memory:")
-    extract.extract_cmt(db, EVENT, root)
-    [evaluation] = list(checks.outlier_drop_mismatch(db, EVENT))
-    assert evaluation.failing and evaluation.evidence["stations"][0]["station"] == "NZ.INZ.10"
-
-
-def test_engine_runs_only_cmt_checks(tmp_path: Path) -> None:
-    db = ingested(tmp_path, m0_scale=10.0)
-    registry.load_cmt_plugins()
-    engine.run_checks(db, checks=registry.CMT_CHECKS)
-    finding = db.execute("SELECT * FROM findings WHERE check_id = 'cmt.moment_inconsistent'").fetchone()
-    assert finding["subject"] == "m0_tensor" and finding["status"] == "open"
-    assert db.execute("SELECT count(*) FROM evaluations WHERE check_id NOT LIKE 'cmt.%'").fetchone()[0] == 0
-    text = issues.brief(db, review="cmt", config=Config())
-    assert "cmt_results?event_id=2026p866048&scope=all" in text
-    assert "ucgmsim/cmt_solutions" in text and "AaronJR474/BayesISOLA" in text
-    assert "rclone" not in text
 
 
 def listed(event_id: str, applied: str | None) -> source.CmtEvent:
@@ -671,87 +433,394 @@ def test_event_row_keeps_a_listed_zero(tmp_path: Path) -> None:
     assert collect._event_row(EVENT, None, root)["depth_km"] == 10.0
 
 
-def observations_file(tmp_path: Path, entries: object) -> Path:
-    path = tmp_path / "observations.json"
-    path.write_text(json.dumps(entries))
-    return path
+# GeoNet's answer for 2026p889813 (2026-12-03), as /quake/<id> gives it.
+QUAKE = {
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [174.967712402, -39.046512604]},
+            "properties": {
+                "publicID": "2026p889813",
+                "time": "2026-11-26T05:32:30.371Z",
+                "depth": 212.55484008789062,
+                "magnitude": 3.3789493960851495,
+                "mmi": -1,
+                "locality": "30 km south-west of Taumarunui",
+                "quality": "best",
+            },
+        }
+    ],
+}
+ORIGIN_TIME = "2026-11-17T10:30:48+00:00"
 
 
-def test_observations_are_recorded_grouped_and_resolved(tmp_path: Path) -> None:
-    db = ingested(tmp_path)
-    assert observe.unexplored(db) == [EVENT]
-    count = observe.import_observations(
-        db,
-        EVENT,
-        observations_file(
-            tmp_path,
-            [
-                {
-                    "key": "synthetics-out-of-phase",
-                    "title": "Synthetics lead the data at distant stations",
-                    "kind": "science",
-                    "severity": "medium",
-                    "confidence": "high",
-                    "body": "WVZ and KHZ, 2-3 s early.",
-                },
-                {"key": "Not A Slug", "title": "skipped"},
-                {"key": "no-title"},
-                "junk",
-            ],
-        ),
+@pytest.fixture(autouse=True)
+def no_geonet(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GeoNet answers a settled origin matching the fixture's posted solution; never the network."""
+    origin = geonet.GeonetOrigin(
+        magnitude=4.9, latitude=-43.03, longitude=171.75, depth_km=10.0, quality="best", time=ORIGIN_TIME
     )
-    assert count == 1 and observe.pending(db) == 1 and observe.unexplored(db) == []
-    brief = issues.brief(db, review="cmt", config=Config())
-    assert "## Observation `synthetics-out-of-phase`" in brief and "WVZ and KHZ" in brief
-    # A simulation brief never shows them.
-    assert "synthetics-out-of-phase" not in issues.brief(db, review="simulation", config=Config())
-    with pytest.raises(ValueError, match="status"):
-        observe.resolve(db, "synthetics-out-of-phase", "maybe", "x")
-    assert (
-        observe.resolve(db, "synthetics-out-of-phase", "filed", "https://github.com/ucgmsim/cmt_solutions/issues/20")
-        == 1
-    )
-    assert observe.pending(db) == 0
-    with pytest.raises(ValueError, match="no unresolved"):
-        observe.resolve(db, "synthetics-out-of-phase", "known", "again")
-    # The key's name and earlier resolution reach the next event's reviewer and triage.
-    assert "`synthetics-out-of-phase` (1 event(s))" in observe.sheet(db, EVENT)
-    db.execute("INSERT INTO events (event_id, event_dir) VALUES ('2026p900000', '2026p900000')")
-    observe.import_observations(
-        db, "2026p900000", observations_file(tmp_path, [{"key": "synthetics-out-of-phase", "title": "Again"}])
-    )
-    assert "resolved before as **filed** on 1 event(s)" in observe.brief_section(db)
+    monkeypatch.setattr(geonet, "fetch_origin", lambda config, event_id: origin)
 
 
-def test_sheet_tells_the_reviewer_nothing_of_the_checks(tmp_path: Path) -> None:
-    db = ingested(tmp_path, m0_scale=10.0)
+def posted_event(
+    db: sqlite3.Connection,
+    event_id: str = EVENT,
+    *,
+    mw: float = 4.8,
+    lat: float = -43.03,
+    lon: float = 171.75,
+    depth: float = 10.0,
+    origin_time: str = ORIGIN_TIME,
+) -> None:
+    """An event row and its cmt.mw: the posted solution."""
+    db.execute(
+        "INSERT INTO events (event_id, event_dir, origin_time, magnitude, latitude, longitude, depth_km)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (event_id, event_id, origin_time, mw, lat, lon, depth),
+    )
+    set_metric(db, event_id, "", "cmt.mw", mw)
+
+
+def geonet_now(
+    db: sqlite3.Connection,
+    event_id: str = EVENT,
+    *,
+    magnitude: float = 4.6,
+    lat: float = -43.03,
+    lon: float = 171.75,
+    depth: float = 12.0,
+    quality: str = "best",
+    time: str = ORIGIN_TIME,
+    fetched_at: str = "2026-11-17T11:30:48+00:00",
+) -> None:
+    """GeoNet's stored current origin of an event."""
+    origin = geonet.GeonetOrigin(
+        magnitude=magnitude, latitude=lat, longitude=lon, depth_km=depth, quality=quality, time=time
+    )
+    geonet.store_origin(db, event_id, origin, fetched_at)
+
+
+def evaluate(db: sqlite3.Connection, event_id: str = EVENT) -> dict[str, Any]:
+    """Each check's evaluation of an event, by check id (absent: not evaluated)."""
+    return {e.check_id: e for check in (checks.magnitude_wild, checks.centroid_wild) for e in check(db, event_id)}
+
+
+def test_parse_quake() -> None:
+    origin = geonet.parse_quake(QUAKE)
+    assert origin == geonet.GeonetOrigin(
+        magnitude=3.3789493960851495,
+        latitude=-39.046512604,
+        longitude=174.967712402,
+        depth_km=212.55484008789062,
+        quality="best",
+        time="2026-11-26T05:32:30.371Z",
+        locality="30 km south-west of Taumarunui",
+    )
+    assert geonet.parse_quake({"type": "FeatureCollection", "features": []}) is None
+    assert geonet.parse_quake([]) is None
+
+
+def test_fetch_origin_asks_for_geojson_version_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.undo()  # the real fetch_origin, over a stubbed HTTP GET
+    calls: list[tuple[str, str, dict[str, str]]] = []
+    answers = iter([(200, json.dumps(QUAKE).encode()), (404, b""), (500, b"")])
+
+    def get(url: str, user_agent: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+        calls.append((url, user_agent, headers or {}))
+        return next(answers)
+
+    monkeypatch.setattr(geonet._http, "get", get)
+    config = Config(geonet_api="https://geonet.test")
+    assert geonet.fetch_origin(config, "2026p889813") == geonet.parse_quake(QUAKE)
+    url, user_agent, headers = calls[0]
+    assert url == "https://geonet.test/quake/2026p889813"
+    assert headers == {"Accept": "application/vnd.geo+json;version=2"}
+    assert user_agent == config.user_agent and not user_agent.startswith("Python-urllib")
+    assert geonet.fetch_origin(config, "2026p000000") is None
+    with pytest.raises(RuntimeError):
+        geonet.fetch_origin(config, "2026p889813")
+
+
+def test_geonet_api_is_a_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AUTO_SCAN_GEONET_API", raising=False)
+    assert Config().geonet_api == "https://api.geonet.org.nz"
+    monkeypatch.setenv("AUTO_SCAN_GEONET_API", "https://geonet.test/")
+    assert Config().geonet_api == "https://geonet.test"
+
+
+def test_only_the_two_checks_are_registered() -> None:
     registry.load_cmt_plugins()
-    engine.run_checks(db, checks=registry.CMT_CHECKS)
-    text = observe.sheet(db, EVENT)
-    assert "cmt.vr" in text and "(this one)" in text
-    for leak in ("moment_inconsistent", "verdict", "reject", "threshold", "finding"):
-        assert leak not in text, leak
+    assert registry.CMT_CHECKS == [checks.magnitude_wild, checks.centroid_wild]
 
 
-def test_failed_reviews_are_retried_then_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    db = ingested(tmp_path)
-    missing = tmp_path / "nothing.json"
-    assert observe.import_observations(db, EVENT, missing) == 0
-    assert observe.unexplored(db) == [EVENT]
-    assert observe.import_observations(db, EVENT, observations_file(tmp_path, {"not": "a list"})) == 0
-    assert observe.unexplored(db) == []
-    # A re-run of the event's CMT is read afresh.
-    monkeypatch.setattr(source, "download_results", fake_download(tmp_path))
-    collect.ingest(Config(cache_dir=tmp_path), db, EVENT, listed(EVENT, "2026-11-18T00:00:00+00:00"))
-    assert observe.unexplored(db) == [EVENT]
+def test_a_close_solution_passes_both() -> None:
+    db = connect(":memory:")
+    posted_event(db)
+    geonet_now(db)
+    evaluations = evaluate(db)
+    assert set(evaluations) == {"cmt.magnitude_wild", "cmt.centroid_wild"}
+    assert not any(e.failing for e in evaluations.values())
 
 
-def test_brief_takes_every_finding_when_unlimited(tmp_path: Path) -> None:
-    db = ingested(tmp_path, m0_scale=10.0)
+@pytest.mark.parametrize(("mw", "fails"), [(5.5, False), (5.7, True), (3.5, False), (3.3, True)])
+def test_magnitude_wild(mw: float, fails: bool) -> None:
+    db = connect(":memory:")
+    posted_event(db, mw=mw)
+    geonet_now(db, magnitude=4.5)
+    set_metric(db, EVENT, "", "cmt.geonet_magnitude", 4.4, None, {"type": "ML"})
+    set_metric(db, EVENT, "all_stations", "cmt.selected", 1.0)
+    set_metric(db, EVENT, "all_stations", "cmt.vr", 0.05)  # a poor fit: context, never a criterion
     set_metric(db, EVENT, "all_stations", "cmt.n_stations", 2.0)
+    evaluation = evaluate(db)["cmt.magnitude_wild"]
+    assert evaluation.failing is fails
+    assert evaluation.value == pytest.approx(abs(mw - 4.5)) and evaluation.threshold == 1.0
+    assert (evaluation.subject, evaluation.resolution, evaluation.kind, evaluation.severity) == (
+        "",
+        "",
+        "science",
+        "high",
+    )
+    assert evaluation.suspect_sources == [checks.CMT_SOLUTIONS, checks.BAYESISOLA]
+    assert "needs review" in evaluation.title and "GeoNet" in evaluation.title
+    evidence = evaluation.evidence
+    assert evidence["posted"]["mw"] == mw and evidence["geonet_now"]["magnitude"] == 4.5
+    assert evidence["geonet_now"]["quality"] == "best" and evidence["geonet_now"]["fetched_at"]
+    assert evidence["cmt_input_origin"] == {"magnitude": 4.4, "detail": {"type": "ML"}}
+    assert (evidence["selected_run"], evidence["selected_vr"], evidence["selected_n_stations"]) == (
+        "all_stations",
+        0.05,
+        2.0,
+    )
+
+
+def test_magnitude_falls_back_on_the_events_row() -> None:
+    db = connect(":memory:")
+    posted_event(db, mw=6.0)
+    db.execute("DELETE FROM metrics WHERE metric = 'cmt.mw'")
+    geonet_now(db, magnitude=4.5)
+    assert evaluate(db)["cmt.magnitude_wild"].failing
+
+
+def test_centroid_wild_by_distance_and_by_depth() -> None:
+    db = connect(":memory:")
+    # 0.6 degrees of latitude is 67 km.
+    posted_event(db, "far", lat=-43.03 + 0.6)
+    geonet_now(db, "far")
+    posted_event(db, "deep", depth=130.0)
+    geonet_now(db, "deep", depth=12.0)
+    posted_event(db, "near", lat=-43.03 + 0.4, depth=100.0)  # 44.5 km and 88 km: inside both
+    geonet_now(db, "near", depth=12.0)
+    far = evaluate(db, "far")["cmt.centroid_wild"]
+    assert far.failing and far.value == pytest.approx(66.7 / 50.0, rel=0.01) and far.threshold == 1.0
+    assert far.evidence["epicentral_km"] == pytest.approx(66.7, rel=0.01)
+    assert "67 km" in far.summary and "depth 10 km" in far.summary
+    deep = evaluate(db, "deep")["cmt.centroid_wild"]
+    assert deep.failing and deep.value == pytest.approx(1.18)
+    assert deep.evidence["depth_difference_km"] == pytest.approx(118.0)
+    near = evaluate(db, "near")["cmt.centroid_wild"]
+    assert not near.failing and near.value == pytest.approx(0.4 * 111.19 / 50.0, rel=1e-3)
+
+
+def test_epicentral_km() -> None:
+    assert checks.epicentral_km(-41.0, 174.0, -41.0, 174.0) == 0.0
+    # One degree of a great circle on the 6371 km sphere.
+    assert checks.epicentral_km(0.0, 0.0, 1.0, 0.0) == pytest.approx(111.19, rel=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("quality", "fetched_at", "evaluated"),
+    [
+        ("best", "2026-11-17T10:40:00+00:00", True),  # reviewed: settled at once
+        ("preliminary", "2026-11-17T12:30:48+00:00", False),  # 2 h after the origin
+        ("automatic", "2026-11-18T10:31:00+00:00", True),  # just over a day after
+        ("deleted", "2026-11-20T00:00:00+00:00", False),
+    ],
+)
+def test_only_settled_origins_are_evaluated(quality: str, fetched_at: str, evaluated: bool) -> None:
+    db = connect(":memory:")
+    posted_event(db, mw=7.0)
+    geonet_now(db, magnitude=4.0, quality=quality, fetched_at=fetched_at)
+    assert bool(evaluate(db)) is evaluated
+
+
+def test_no_geonet_origin_no_evaluation() -> None:
+    db = connect(":memory:")
+    posted_event(db, mw=7.0)
+    assert evaluate(db) == {}
+
+
+def test_geonet_due() -> None:
+    db = connect(":memory:")
+    now = geonet.parse_time("2026-11-20T00:00:00+00:00")
+    for event_id, origin_time in [
+        ("never_fetched_old", "2026-10-01T00:00:00+00:00"),
+        ("best_recent", "2026-11-19T00:00:00+00:00"),
+        ("preliminary_recent", "2026-11-18T00:00:00+00:00"),
+        ("preliminary_old", "2026-11-16T00:00:00+00:00"),
+    ]:
+        posted_event(db, event_id, origin_time=origin_time)
+    geonet_now(db, "best_recent", time="2026-11-19T00:00:00Z")
+    geonet_now(db, "preliminary_recent", quality="preliminary", time="2026-11-18T00:00:00Z")
+    geonet_now(db, "preliminary_old", quality="automatic", time="2026-11-16T00:00:00Z")
+    assert collect.geonet_due(db, now) == ["never_fetched_old", "preliminary_recent"]
+
+
+def test_ingest_stores_geonet_after_the_extractors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Config(cache_dir=tmp_path)
+    db = connect(":memory:")
+    monkeypatch.setattr(source, "download_results", fake_download(tmp_path))
+    collect.ingest(config, db, EVENT, listed(EVENT, "2026-11-17T10:58:38+00:00"))
+    assert (geonet.stored_detail(db, EVENT) or {}).get("quality") == "best"
+    assert db.execute("SELECT value FROM metrics WHERE metric = ?", (geonet.DEPTH_KM,)).fetchone()[0] == 10.0
+
+    def down(config: Config, event_id: str) -> geonet.GeonetOrigin:
+        raise OSError("GeoNet is down")
+
+    monkeypatch.setattr(geonet, "fetch_origin", down)
+    assert collect.ingest(config, db, EVENT, listed(EVENT, "2026-11-18T00:00:00+00:00"))
+    assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+    assert db.execute("SELECT count(*) FROM metrics WHERE metric = 'cmt.vr'").fetchone()[0] == 3
+    assert geonet.stored_detail(db, EVENT) is None  # wiped with the old CMT; due for the next run
+    assert collect.geonet_due(db) == [EVENT]
+
+
+def test_scheduled_collect_refreshes_unsettled_origins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Config(cache_dir=tmp_path)
+    db = connect(":memory:")
+    db.execute("INSERT INTO meta VALUES ('cmt_since', '2026-11-01T00:00:00+00:00')")
+    posted_event(db, "a")
+    posted_event(db, "b")
+    posted_event(db, "settled")
+    geonet_now(db, "settled")
+    geonet_now(db, "b", magnitude=3.0, quality="preliminary")
+    monkeypatch.setattr(collect, "geonet_due", lambda db: ["a", "b"])
+    monkeypatch.setattr(source, "list_cmt_events", lambda config: [])
+    fetched: list[str] = []
+
+    def fetch(config: Config, event_id: str) -> geonet.GeonetOrigin:
+        fetched.append(event_id)
+        if event_id == "b":
+            raise TimeoutError("GeoNet timed out")
+        return geonet.GeonetOrigin(magnitude=4.2, latitude=-43.0, longitude=171.7, depth_km=9.0, quality="best")
+
+    monkeypatch.setattr(geonet, "fetch_origin", fetch)
+    collect.collect(config, db)
+    assert fetched == ["a", "b"]
+    assert (
+        db.execute("SELECT value FROM metrics WHERE event_id = 'a' AND metric = ?", (geonet.MAGNITUDE,)).fetchone()[0]
+        == 4.2
+    )
+    # b's failed fetch keeps what was stored.
+    assert (geonet.stored_detail(db, "b") or {}).get("quality") == "preliminary"
+    assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 3
+
+
+def add_finding(db: sqlite3.Connection, check_id: str, status: str, url: str | None = None) -> int:
+    cursor = db.execute(
+        "INSERT INTO findings (check_id, subject, kind, severity, status, title, summary, issue_url)"
+        " VALUES (?, '', 'science', 'medium', ?, 't', 'old summary', ?)",
+        (check_id, status, url),
+    )
+    assert cursor.lastrowid is not None
+    return cursor.lastrowid
+
+
+def test_retire_findings_dismisses_every_live_finding_of_a_retired_check() -> None:
+    db = connect(":memory:")
+    url = "https://github.com/ucgmsim/cmt_solutions/issues/1"
+    ids = {
+        "filed": add_finding(db, "cmt.verdict", "filed", url),
+        "fix_pending": add_finding(db, "cmt.low_variance_reduction", "fix_pending", url),
+        "open": add_finding(db, "cmt.perf.slow_pipeline", "open"),
+        "verified": add_finding(db, "cmt.posterior_overconfident", "verified"),
+        "dismissed": add_finding(db, "cmt.perf.stage_regression", "dismissed"),
+        "live": add_finding(db, "cmt.magnitude_wild", "filed", url),
+    }
+    assert checks.retire_findings(db, now="2026-12-03T00:00:00+00:00") == 3
+    status = {
+        name: db.execute("SELECT status, summary FROM findings WHERE id = ?", (i,)).fetchone()
+        for name, i in ids.items()
+    }
+    assert {name: row["status"] for name, row in status.items()} == {
+        "filed": "dismissed",
+        "fix_pending": "dismissed",
+        "open": "dismissed",
+        "verified": "verified",
+        "dismissed": "dismissed",
+        "live": "filed",
+    }
+    assert status["filed"]["summary"] == (
+        "old summary\n\nDismissed 2026-12-03T00:00:00+00:00: check retired (the CMT review now flags only"
+        " magnitudes and centroids wildly different from GeoNet's)."
+    )
+    assert status["dismissed"]["summary"] == "old summary"
+    assert checks.retire_findings(db) == 0
+
+    # Only the live check's finding is followed on GitHub.
+    viewed: list[str] = []
+
+    def runner(args: Any) -> Any:
+        import subprocess
+
+        viewed.append(args[3])
+        assert args[1:3] == ["issue", "view"], f"gh {args[1:3]} on a retired finding"
+        return subprocess.CompletedProcess(args, 0, json.dumps({"state": "OPEN"}), "")
+
+    db.execute("UPDATE findings SET issue_url = ? WHERE id = ?", (url + "0", ids["live"]))
+    issues.verify(db, runner=runner)
+    assert viewed == [url + "0"]
+
+
+def test_cli_check_and_verify_retire_old_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "cmt.db"
+    db = connect(db_path)
+    old = add_finding(db, "cmt.verdict", "filed", "https://github.com/ucgmsim/cmt_solutions/issues/1")
+    db.commit()
+    db.close()
+    monkeypatch.setattr(issues, "_run", lambda args: pytest.fail(f"ran {args}"))
+    assert cli.main(["--db", str(db_path), "--review", "cmt", "verify"]) == 0
+    db = connect(db_path)
+    assert db.execute("SELECT status FROM findings WHERE id = ?", (old,)).fetchone()[0] == "dismissed"
+
+
+def wild_history(db: sqlite3.Connection, n_events: int) -> None:
+    """``n_events`` events a day apart, of which only the first is wildly off GeoNet's magnitude."""
+    for i in range(n_events):
+        event_id = f"2026p{i:06d}"
+        origin_time = f"2026-11-{i + 1:02d}T00:00:00+00:00"
+        posted_event(db, event_id, mw=6.5 if i == 0 else 4.6, origin_time=origin_time)
+        geonet_now(db, event_id, magnitude=4.5, time=origin_time)
+
+
+def test_any_wild_solution_opens_a_finding_and_keeps_it_open() -> None:
+    db = connect(":memory:")
+    wild_history(db, 6)
     registry.load_cmt_plugins()
+    # The simulations' rule leaves a failure followed by passes alone ...
     engine.run_checks(db, checks=registry.CMT_CHECKS)
-    n = db.execute("SELECT count(*) FROM findings WHERE status = 'open'").fetchone()[0]
-    assert n >= 3
-    assert issues.brief(db, max_findings=0, review="cmt", config=Config()).count("\n## Finding ") == n
-    assert issues.brief(db, max_findings=2, review="cmt", config=Config()).count("\n## Finding ") == 2
+    assert db.execute("SELECT count(*) FROM findings").fetchone()[0] == 0
+    # ... the CMT review opens one finding for every wild solution, across events.
+    engine.run_checks(db, checks=registry.CMT_CHECKS, every_failure=True)
+    [finding] = db.execute("SELECT * FROM findings").fetchall()
+    assert (finding["check_id"], finding["subject"], finding["status"]) == ("cmt.magnitude_wild", "", "open")
+    assert finding["first_event"] == finding["last_event"] == "2026p000000"
+    engine.run_checks(db, checks=registry.CMT_CHECKS, every_failure=True)
+    assert db.execute("SELECT status FROM findings").fetchone()[0] == "open"  # five passes since: not self-closed
+
+
+def test_brief_lists_every_failing_solution(tmp_path: Path) -> None:
+    db = connect(":memory:")
+    wild_history(db, 3)
+    for event_id in ("2026p000001", "2026p000002"):
+        db.execute("UPDATE metrics SET value = 6.0 WHERE event_id = ? AND metric = 'cmt.mw'", (event_id,))
+        db.execute("UPDATE events SET magnitude = 6.0 WHERE event_id = ?", (event_id,))
+    registry.load_cmt_plugins()
+    engine.run_checks(db, checks=registry.CMT_CHECKS, every_failure=True)
+    text = issues.brief(db, max_findings=0, review="cmt", config=Config())
+    assert text.count("\n## Finding ") == 1
+    for i in range(3):
+        assert f"cmt_results?event_id=2026p00000{i}&scope=all" in text
+    assert "ucgmsim/cmt_solutions" in text and "AaronJR474/BayesISOLA" in text
+    assert "rclone" not in text and "bservation" not in text
