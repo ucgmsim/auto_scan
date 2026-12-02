@@ -33,6 +33,7 @@ next events          the check passes on a run built after the fix -> `verified`
 | SimDB | `GET {simdb_api}/api/events/<id>/station-ims?dataset=realtime` (public; the default `simdb_api` already ends in `/api`, so the URL has `/api/api/`) | simulated IMs at real stations; only the finest resolution ingested |
 | SeismicNow | `GET {seismicnow_api}/download/flatfiles?event_id=<id>` (public) | a zip of NZGMDB-style flatfiles: observed IMs per component, `gmc_predictions.csv`, `snr_metadata.csv`, `fmax.csv`, `phase_arrival_table.csv`, `site_table.csv`, `earthquake_source_table.csv` |
 | SeismicNow CMT | `GET {seismicnow_api}/earthquakes?page=<n>&has_cmt=true&event_id=&min_magnitude=&max_magnitude=&min_depth=&max_depth=` (pages from 0, every key required) and `GET {seismicnow_api}/download/cmt_results?event_id=<id>&scope=all` (public) | the earthquakes with a posted CMT and `cmt_applied_at`; a zip of every run's result tables, figures, reports, logs and `timings.csv` (CMT review only) |
+| GeoNet | `GET https://api.geonet.org.nz/quake/<id>` (public) | the event's current origin: magnitude, epicentre, depth, quality (CMT review only) |
 
 Both quakecoresoft APIs need `Config.user_agent` (Cloudflare blocks urllib's).
 A real event's files are in the session scratchpad for reference (paths in each
@@ -74,7 +75,7 @@ src/auto_scan/
   checks/perf.py, checks/ops.py                                              [perf]
   publish.py    pull(config, db_path), push(config, db_path, datasette=True) [deploy]
   issues.py     brief(db, max_findings), link(db, id, url), dismiss(db, id, reason), verify(db)  [deploy]
-  cmt/          the CMT review: source.py, collect.py, extract.py, checks.py (see below)  [cmt]
+  cmt/          the CMT review: source.py, geonet.py, collect.py, extract.py, checks.py (see below)  [cmt]
 .github/workflows/, prompts/, README.md                                      [deploy]
 tests/test_<module>.py                                                       each owner
 ```
@@ -187,16 +188,29 @@ the first run) or re-applied since ingested (meta `cmt_applied:<event_id>`); any
 other event is reviewed by naming it. Nothing in the code knows about SeismicNow's
 older CMT layout: an event without `cmt_selection.csv` simply has no runs.
 
-Three layers, since a check only finds what someone thought to test. `checks.py`: one
-finding per problem across events (pipeline checks, and the product criteria, which use
-fixed references, never the history). `verdict.py`: `cmt.verdict` grades each posted
-solution from those criteria, with the event id as the finding's subject, and
-`cmt.population.*` reads the last 20 verdicts together. `observe.py`: the open-ended
-review, one Claude per event with the download and a sheet of numbers but no word of
-the checks; its observations (table `observations`, keyed by phenomenon, status `new`,
-`known`, `filed` or `dismissed`) are resolved by the triage, which proposes a new check
-for what nothing covered. Meta `explored:<event_id>` marks an event read
-(`explore_attempts:<event_id>` counts failed reviews, two at most).
+The review flags a posted CMT only when its magnitude or centroid looks massively
+wrong. `checks.py` has two checks, each one finding across all events (empty subject,
+kind `science`, severity `high`): `cmt.magnitude_wild` (|posted Mw − GeoNet's current
+magnitude| > 1.0) and `cmt.centroid_wild` (posted centroid more than 50 km from GeoNet's
+current epicentre, or more than 100 km from its depth). GeoNet's current origin is
+fetched at ingest and refreshed while the event is under 3 days old, until its quality
+is `best`; it is stored as `cmt.geonet_now.{magnitude,latitude,longitude,depth_km}`. An
+event is evaluated only once that quality is `best` or the origin is over 24 h old.
+
+GeoNet is a trigger, not a reference: its automatic origins, ML and default depths can
+be the wrong side. A failing check asks the triage to review those events, and the
+triage decides which side is wrong. Fit quality (VR, station count, isotropic share,
+grid edge, agreement between runs, jackknife, posterior) and timings are not checked:
+none of them alone makes a posted solution wrong. Findings of checks that no longer
+exist are dismissed when the checks run.
+
+The open-ended reading of a CMT's download (no checklist) is not part of this review.
+It belongs to the simulation triage (`prompts/triage.md`), which runs it when
+`science.event_term` fails: the recordings are far off both the simulation and the NSHM
+GMMs the same way, while those two agree. The simulation is built from the posted CMT
+and the GMMs are computed for the same source, so that is independent evidence that the
+CMT is wrong. A massively wrong CMT found there is linked or filed in
+`ucgmsim/cmt_solutions` under the same rules as this review's triage.
 
 ## Hosting
 

@@ -3,9 +3,12 @@
 SeismicNow (the NZGMDB pipeline) runs ``cmt_solutions``' ``auto_cmt``, which runs
 BayesISOLA's 1-D centroid moment tensor inversion three times an event
 (``all_stations``, ``azimuth``, ``drop_outliers_dev``), picks a main solution and
-posts it. This package reviews each one for scientific and performance problems,
-with the same findings lifecycle and triage as the simulations, in its own
-database, ``cmt.db`` (the same schema as ``scan.db``):
+posts it. This package flags a posted solution only when its magnitude or its
+centroid looks massively wrong: wildly different from GeoNet's current origin.
+GeoNet is not a reference, so such a difference asks for a review of the solution
+(the triage reads the download and decides which side is wrong), nothing more.
+Findings follow the same lifecycle and triage as the simulations', in the review's
+own database, ``cmt.db`` (the same schema as ``scan.db``):
 
 ==================== ================================================================
 table                holds, for the CMT review
@@ -17,11 +20,15 @@ runs                 one row a CMT run: ``resolution`` is the run's name
                      failure), ``written`` when SeismicNow applied the solution
                      (``cmt_applied_at``): what orders events as runs of the code
 metrics              ``cmt.*``; ``resolution`` is the run, or ``''`` for the event
+                     (``cmt.geonet_now.*``: GeoNet's current origin)
 evaluations          as for the simulations; check ids start ``cmt.``
 findings             as for the simulations
 run_sources          empty: SeismicNow's results record no code versions
 ==================== ================================================================
 
-Modules: ``source`` (SeismicNow's listing and download), ``collect`` (which
-events to ingest), ``extract`` (the metrics), ``checks`` (the checks).
+Modules: ``source`` (SeismicNow's listing and download), ``geonet`` (GeoNet's
+current origin of an event), ``collect`` (which events to ingest, and refreshing
+GeoNet's origins), ``extract`` (the metrics, kept for the dashboard), ``checks``
+(``cmt.magnitude_wild`` and ``cmt.centroid_wild``, and retiring the findings of
+checks no longer run).
 """

@@ -56,6 +56,9 @@ class Config:
         SimDB's API root, the part before ``/api/...`` (``AUTO_SCAN_SIMDB_API``).
     seismicnow_api : str
         SeismicNow's API root (``AUTO_SCAN_SEISMICNOW_API``).
+    geonet_api : str
+        GeoNet's API root (``AUTO_SCAN_GEONET_API``): the CMT review reads each
+        event's current origin from ``/quake/<event_id>``.
     cache_dir : Path
         Where an event's downloaded inputs are kept (``AUTO_SCAN_CACHE``).
     db_path : Path
@@ -65,7 +68,7 @@ class Config:
         is kept in the state store beside ``scan.db``.
     user_agent : str
         Sent with every HTTP request: Cloudflare in front of SimDB and SeismicNow
-        refuses the default urllib one (error 1010).
+        refuses the default urllib one (error 1010). GeoNet's API gets it too.
     resolutions : tuple of str
         The resolutions looked for in each event's directory.
     """
@@ -95,6 +98,9 @@ class Config:
         default_factory=lambda: _env(
             "AUTO_SCAN_SEISMICNOW_API", "https://quakecoresoft.canterbury.ac.nz/seismicnow/api"
         ).rstrip("/")
+    )
+    geonet_api: str = field(
+        default_factory=lambda: _env("AUTO_SCAN_GEONET_API", "https://api.geonet.org.nz").rstrip("/")
     )
     cache_dir: Path = field(default_factory=lambda: Path(_env("AUTO_SCAN_CACHE", "~/.cache/auto-scan")).expanduser())
     db_path: Path = field(default_factory=lambda: Path(_env("AUTO_SCAN_DB", "scan.db")).expanduser())

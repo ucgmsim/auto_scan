@@ -305,7 +305,8 @@ def _brief_one(db: sqlite3.Connection, config: Config, finding: sqlite3.Row, rev
         failing_events = list(
             dict.fromkeys(row["event_id"] for row in evaluations if row["failing"] and row["event_id"])
         )
-        for event_id in failing_events[-3:]:
+        # Every one: each failing event is a posted solution the triage must read.
+        for event_id in failing_events:
             lines.append(f"- `{event_id}`: {cmt_download_url(config, event_id)}")
         if not failing_events:
             lines.append("(no failing event recorded)")
@@ -379,19 +380,13 @@ def brief(
     Returns
     -------
     str
-        The brief, or ``""`` when nothing is open. For the CMT review it ends with
-        the unresolved observations of the open-ended review, if any.
+        The brief, or ``""`` when nothing is open.
     """
     config = config or Config()
     findings = unfiled_open(db)
-    observations = ""
-    if review == "cmt":
-        from auto_scan.cmt import observe
-
-        observations = observe.brief_section(db)
     chosen = findings if max_findings <= 0 else findings[:max_findings]
     if not chosen:
-        return observations
+        return ""
     if review == "cmt":
         where = (
             f"CMT results: `{config.seismicnow_api}/download/cmt_results?event_id=<event>&scope=all`."
@@ -408,8 +403,7 @@ def brief(
     ]
     if len(findings) > len(chosen):
         head += [f"{len(findings) - len(chosen)} more wait for the next run; leave them alone.", ""]
-    text = "\n".join(head) + "\n" + "\n".join(_brief_one(db, config, finding, review) for finding in chosen)
-    return text + ("\n" + observations if observations else "")
+    return "\n".join(head) + "\n" + "\n".join(_brief_one(db, config, finding, review) for finding in chosen)
 
 
 def link(db: sqlite3.Connection, finding_id: int, url: str) -> None:

@@ -145,7 +145,8 @@ CREATE TABLE IF NOT EXISTS evaluations (
 );
 
 -- What an open-ended review of one event noticed, with no check behind it (the CMT
--- review's explorer, auto_scan.cmt.observe): one row an event and phenomenon.
+-- review's explorer, now retired: nothing writes it, but existing databases and the
+-- dashboard still hold and read it): one row an event and phenomenon.
 CREATE TABLE IF NOT EXISTS observations (
     event_id TEXT NOT NULL,
     key TEXT NOT NULL,                  -- names the phenomenon across events, e.g. depth-pinned-at-floor

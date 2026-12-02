@@ -14,6 +14,9 @@ need no GitHub access:
 - **self-close**: an ``open`` finding whose check passed on 3 consecutive later
   events becomes ``verified`` with no issue.
 
+With ``every_failure`` (the CMT review), any failure since the pair's last closed
+finding opens one, and an open finding never self-closes.
+
 An event fails a pair when any of its resolutions does. ``fix_pending``,
 ``verified``-after-issue and ``regressed`` are set by ``issues.verify``.
 
@@ -195,12 +198,19 @@ def _from_evaluation(evaluation: Evaluation) -> dict[str, Any]:
 
 
 def _apply_lifecycle(
-    db: sqlite3.Connection, check_id: str, subject: str, failures: dict[str, Evaluation], now: str
+    db: sqlite3.Connection,
+    check_id: str,
+    subject: str,
+    failures: dict[str, Evaluation],
+    now: str,
+    every_failure: bool = False,
 ) -> None:
     """Open, update or self-close the finding of one pair from its stored history.
 
     ``failures`` maps event id to this run's failing evaluation there (the source
-    of a finding's title, summary and evidence).
+    of a finding's title, summary and evidence). With ``every_failure``, any
+    failure after the closed boundary opens a finding, and an open one never
+    self-closes.
     """
     history = _event_history(db, check_id, subject)
     if not history:
@@ -211,14 +221,19 @@ def _apply_lifecycle(
             return
         boundary = _closed_boundary(db, check_id, subject)
         recent = [h for h in history if boundary is None or (h["simulated_at"] or "") > boundary]
-        window = recent[-OPEN_WINDOW:]
-        if not window:
-            return
-        failing = [h for h in window if h["failing"]]
-        if not (window[-1]["failing"] or len(failing) >= OPEN_MIN_FAILURES):
-            return
+        if every_failure:
+            failing = [h for h in recent if h["failing"]]
+            if not failing:
+                return
+        else:
+            window = recent[-OPEN_WINDOW:]
+            if not window:
+                return
+            failing = [h for h in window if h["failing"]]
+            if not (window[-1]["failing"] or len(failing) >= OPEN_MIN_FAILURES):
+                return
         last_index = max(i for i, h in enumerate(recent) if h["failing"])
-        if len(recent) - 1 - last_index >= SELF_CLOSE_PASSES:
+        if not every_failure and len(recent) - 1 - last_index >= SELF_CLOSE_PASSES:
             return
         source = next((failures[h["event_id"]] for h in reversed(failing) if h["event_id"] in failures), None)
         if source is None:
@@ -264,7 +279,7 @@ def _apply_lifecycle(
         if last in failures:
             changes |= _from_evaluation(failures[last])
             changes["severity"] = failures[last].severity
-    if finding["status"] == "open":
+    if finding["status"] == "open" and not every_failure:
         last_event = changes.get("last_event", finding["last_event"])
         after = ids.index(last_event) + 1 if last_event in ids else start
         passes = history[after:]
@@ -280,7 +295,12 @@ def _apply_lifecycle(
     _update(db, finding, changes, now)
 
 
-def run_checks(db: sqlite3.Connection, event: str | None = None, checks: list[registry.Check] | None = None) -> None:
+def run_checks(
+    db: sqlite3.Connection,
+    event: str | None = None,
+    checks: list[registry.Check] | None = None,
+    every_failure: bool = False,
+) -> None:
     """Evaluate every check and update the findings.
 
     Parameters
@@ -292,6 +312,11 @@ def run_checks(db: sqlite3.Connection, event: str | None = None, checks: list[re
     checks : list of Check, optional
         The checks to run, by default every simulation check (``registry.CHECKS``,
         after ``load_plugins``). The CMT review passes ``registry.CMT_CHECKS``.
+    every_failure : bool, optional
+        Open a finding on any failure since the pair's last closed finding, not
+        only on a recent one, and never self-close an open finding. For checks
+        each of whose failures needs a person's look whatever came after (the
+        CMT review: a wildly wrong solution stays posted), by default False.
     """
     if checks is None:
         registry.load_plugins()
@@ -324,7 +349,7 @@ def run_checks(db: sqlite3.Connection, event: str | None = None, checks: list[re
                     failures[evaluation.event_id] = evaluation
     for (check_id, subject), failures in touched.items():
         try:
-            _apply_lifecycle(db, check_id, subject, failures, now)
+            _apply_lifecycle(db, check_id, subject, failures, now, every_failure)
         except Exception:  # noqa: BLE001
             _log(f"findings lifecycle failed for {check_id} [{subject}]:\n{traceback.format_exc()}")
     db.commit()
